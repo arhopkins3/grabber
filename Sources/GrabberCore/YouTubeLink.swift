@@ -16,6 +16,13 @@ public enum YouTubeLink: Equatable, Sendable {
         }
     }
 
+    /// The page listing a channel's playlists.
+    public var playlistsPage: String? {
+        guard case .channel(let path) = self else { return nil }
+        let base = path.split(separator: "/").filter { !["videos", "shorts", "streams", "playlists"].contains($0) }.joined(separator: "/")
+        return "https://www.youtube.com/\(base)/playlists"
+    }
+
     public static func videoURL(_ id: String) -> String { "https://www.youtube.com/watch?v=\(id)" }
 
     public static func parse(_ text: String) -> YouTubeLink? {
@@ -50,12 +57,12 @@ public enum YouTubeLink: Equatable, Sendable {
 
     private static func channel(_ base: [String], tab: String?) -> YouTubeLink? {
         var pieces = base
-        if let tab, ["videos", "shorts", "streams"].contains(tab) { pieces.append(tab) }
+        if let tab, ["videos", "shorts", "streams", "playlists"].contains(tab) { pieces.append(tab) }
         let encoded = pieces.compactMap { $0.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) }
         return .channel(path: encoded.joined(separator: "/"))
     }
 
-    private static func isToken(_ s: String) -> Bool {
+    static func isToken(_ s: String) -> Bool {
         !s.isEmpty && s.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
     }
 }

@@ -105,6 +105,19 @@ public struct ListingEntry: Identifiable, Hashable, Sendable {
     public var group: String
 }
 
+public struct PlaylistLink: Decodable, Identifiable, Hashable, Sendable {
+    public var id: String
+    public var title: String
+
+    public static func decode(_ data: Data) throws -> [PlaylistLink] {
+        struct Page: Decodable { struct Entry: Decodable { var id: String?; var title: String? }; var entries: [Entry?]? }
+        return try JSONDecoder().decode(Page.self, from: data).entries?.compactMap { entry in
+            guard let id = entry?.id, YouTubeLink.isToken(id) else { return nil }
+            return .init(id: id, title: entry?.title ?? id)
+        } ?? []
+    }
+}
+
 public struct Listing: Sendable {
     public var title: String
     public var entries: [ListingEntry]

@@ -6,6 +6,19 @@ public struct GrabSettings: Codable, Equatable, Sendable {
     public var codec: CodecPreference = .vp9
     public var browser: Browser = .none
     public var separateSubtitleFiles = false
+    /// Kodi wants films and series in different folders. Nil means a "TV Shows" folder inside the library,
+    /// or the library itself when that already holds shows.
+    public var seriesDestination: Destination?
+
+    public var seriesPath: String {
+        seriesDestination?.path ?? (layout == .tvShows ? destination.path : destination.path + "/TV Shows")
+    }
+
+    func seriesRoot() throws -> URL {
+        if let seriesDestination { return try seriesDestination.resolve() }
+        let root = try destination.resolve()
+        return layout == .tvShows ? root : root.appending(path: "TV Shows", directoryHint: .isDirectory)
+    }
 
     public init(destination: Destination) { self.destination = destination }
 }
@@ -21,6 +34,8 @@ public struct GrabUpdate: Sendable {
     public var stage: Stage
     public var title: String?
     public var quality: String?
+    /// Sent once, when YouTube's details have arrived.
+    public var info: VideoInfo?
 }
 
 public struct GrabResult: Sendable {
@@ -42,7 +57,8 @@ public struct Pipeline: Sendable {
 
     /// Finished work stays in the work folder until it is in the library, so a retry
     /// resumes a partial download, or only repeats the move when the drive was offline.
-    public func grab(id: String, settings: GrabSettings, onUpdate: @escaping @Sendable (GrabUpdate) -> Void) async throws -> GrabResult {
+    public func grab(id: String, settings: GrabSettings, film: @Sendable () async -> FilmDecision = { .automatic },
+                     onUpdate: @escaping @Sendable (GrabUpdate) -> Void) async throws -> GrabResult {
         let fm = FileManager.default
         let work = workFolder(id)
         try fm.createDirectory(at: work, withIntermediateDirectories: true)
@@ -59,11 +75,19 @@ public struct Pipeline: Sendable {
             }
         }
         let info = saved.info
+        // Asked as late as possible, so the choice can be made while the video downloads.
+        var chosen: Film?, episode: Episode?
+        switch await film() {
+        case .automatic: break
+        case .film(let film): chosen = film
+        case .episode(let found): episode = found
+        case .undecided: throw GrabError.needsFilm
+        }
         onUpdate(.init(stage: .moving(fraction: 0), title: info.title, quality: info.qualityLabel))
         let subtitles = Self.subtitleFiles(info, in: work)
-        let path = try await deliver(info, finished: finished, subtitles: subtitles, work: work, settings: settings, ytDlp: ytDlp, onUpdate: onUpdate)
+        let (path, artworkWarning) = try await deliver(info, film: chosen, episode: episode, finished: finished, subtitles: subtitles, work: work, settings: settings, ytDlp: ytDlp, onUpdate: onUpdate)
         try? fm.removeItem(at: work)
-        return .init(title: info.title, path: path, quality: info.qualityLabel, subtitleCount: subtitles.count, warning: saved.warning)
+        return .init(title: info.title, path: path, quality: info.qualityLabel, subtitleCount: subtitles.count, warning: [saved.warning, artworkWarning].compactMap { $0 }.joined(separator: " ").nilIfEmpty)
     }
 
     private func fetch(id: String, work: URL, finished: URL, settings: GrabSettings, ytDlp: YtDlp,
@@ -82,7 +106,7 @@ public struct Pipeline: Sendable {
         let infoFile = work.appending(path: "info.json")
         try probe.stdout.write(to: infoFile)
 
-        onUpdate(.init(stage: .subtitles, title: info.title, quality: quality))
+        onUpdate(.init(stage: .subtitles, title: info.title, quality: quality, info: info))
         let warning = try await fetchSubtitlesAndArtwork(info, infoFile: infoFile, work: work, ytDlp: ytDlp)
 
         onUpdate(.init(stage: .downloading(fraction: nil, bytesPerSecond: nil), title: info.title, quality: quality))
@@ -169,24 +193,38 @@ public struct Pipeline: Sendable {
         }
     }
 
-    private func deliver(_ info: VideoInfo, finished: URL, subtitles: [SubtitleFile], work: URL, settings: GrabSettings,
-                         ytDlp: YtDlp, onUpdate: @escaping @Sendable (GrabUpdate) -> Void) async throws -> String {
+    private func deliver(_ info: VideoInfo, film: Film?, episode: Episode?, finished: URL, subtitles: [SubtitleFile], work: URL, settings: GrabSettings,
+                         ytDlp: YtDlp, onUpdate: @escaping @Sendable (GrabUpdate) -> Void) async throws -> (String, String?) {
         let fm = FileManager.default
-        let root = try settings.destination.resolve()
+        let root = try episode == nil ? settings.destination.resolve() : settings.seriesRoot()
         do {
-            let (placement, folder) = try await Library.shared.reserve(info, layout: settings.layout, root: root)
+            let (placement, folder) = try await Library.shared.reserve(info, layout: settings.layout, film: film, episode: episode, root: root)
             func put(_ source: URL, _ suffix: String) throws {
                 try Library.deliver(source, to: folder.appending(path: placement.baseName + suffix)) { _ in }
             }
             let artwork = work.appending(path: "extras.jpg")
-            if fm.fileExists(atPath: artwork.path) {
+            let still = work.appending(path: "still.jpg")
+            if let path = episode?.still, await Self.fetchImage(path, to: still) {
+                try put(still, "-thumb.jpg")
+            } else if fm.fileExists(atPath: artwork.path) {
                 try put(artwork, "-thumb.jpg")
-                if settings.layout == .movies { try put(artwork, "-fanart.jpg") }
+            }
+            var missing: [String] = []
+            for (name, path) in [("poster", film?.poster), ("fanart", film?.backdrop)] {
+                guard let path else { continue }
+                let image = work.appending(path: name + ".jpg")
+                if await Self.fetchImage(path, to: image) { try put(image, "-\(name).jpg") } else { missing.append(name) }
+            }
+            // YouTube's picture stands in when TMDB has no backdrop.
+            if settings.layout == .movies, episode == nil, film?.backdrop == nil || missing.contains("fanart"), fm.fileExists(atPath: artwork.path) {
+                try put(artwork, "-fanart.jpg")
             }
             if settings.separateSubtitleFiles {
                 for sub in subtitles { try put(sub.url, ".\(sub.track.key).srt") }
             }
-            if let show = placement.showFolder {
+            if let episode, let show = placement.showFolder {
+                missing += await Self.addSeriesDetails(episode, folder: root.appending(path: show, directoryHint: .isDirectory), artwork: artwork)
+            } else if let show = placement.showFolder {
                 await addShowDetails(info, folder: root.appending(path: show, directoryHint: .isDirectory), ytDlp: ytDlp)
             }
             let target = folder.appending(path: placement.baseName + ".mkv")
@@ -197,10 +235,38 @@ public struct Pipeline: Sendable {
                 lastPercent = percent
                 onUpdate(.init(stage: .moving(fraction: fraction), title: info.title, quality: info.qualityLabel))
             }
-            return target.path
+            return (target.path, missing.isEmpty ? nil : "TMDB's \(missing.joined(separator: " and ")) couldn't be fetched.")
         } catch where !(error is CancellationError) && !fm.fileExists(atPath: root.path) {
-            throw GrabError.destinationUnavailable(settings.destination.path)
+            throw GrabError.destinationUnavailable(episode == nil ? settings.destination.path : settings.seriesPath)
         }
+    }
+
+    /// Written once per show. Returns the pictures that couldn't be fetched; later episodes try again.
+    private static func addSeriesDetails(_ episode: Episode, folder: URL, artwork: URL) async -> [String] {
+        let fm = FileManager.default, series = episode.series
+        let nfo = folder.appending(path: "tvshow.nfo")
+        if !fm.fileExists(atPath: nfo.path) { try? Data(NFO.series(series).utf8).write(to: nfo) }
+        var missing: [String] = []
+        for (name, path) in [("poster", series.poster), ("fanart", series.backdrop),
+                             (String(format: "season%02d-poster", episode.season), episode.seasonPoster)] {
+            let target = folder.appending(path: name + ".jpg")
+            guard let path, !fm.fileExists(atPath: target.path) else { continue }
+            if await !fetchImage(path, to: target) { missing.append(name) }
+        }
+        // A show TMDB doesn't have still gets a picture.
+        let fanart = folder.appending(path: "fanart.jpg")
+        if series.backdrop == nil, !fm.fileExists(atPath: fanart.path) { try? fm.copyItem(at: artwork, to: fanart) }
+        return missing
+    }
+
+    private static func fetchImage(_ path: String, to target: URL) async -> Bool {
+        guard let url = TMDB.imageURL(path, size: "original") else { return false }
+        for attempt in 1...3 {
+            if let (data, response) = try? await URLSession.shared.data(from: url), (response as? HTTPURLResponse)?.statusCode == 200,
+               (try? data.write(to: target)) != nil { return true }
+            if attempt < 3 { try? await Task.sleep(for: .seconds(2)) }
+        }
+        return false
     }
 
     /// Channel description and artwork, so Kodi can show the channel as a series. Best effort.
@@ -252,4 +318,8 @@ final class Meter: @unchecked Sendable {
             return min(1, highest)
         }
     }
+}
+
+extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
 }

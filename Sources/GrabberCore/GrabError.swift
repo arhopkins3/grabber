@@ -10,6 +10,8 @@ public enum GrabError: Error, Equatable, LocalizedError, Sendable {
     case diskFull(needed: Int64, free: Int64)
     case destinationUnavailable(String)
     case lowerQuality(expected: Int, got: Int)
+    /// Downloaded, but the user hasn't said which film it is.
+    case needsFilm
     case other(String)
 
     public var errorDescription: String? {
@@ -24,6 +26,7 @@ public enum GrabError: Error, Equatable, LocalizedError, Sendable {
             "Not enough space on this Mac: about \(needed.formatted(.byteCount(style: .file))) is needed while working, \(free.formatted(.byteCount(style: .file))) is free."
         case .destinationUnavailable(let path): "Can't reach \(path). The video is kept on this Mac and will be moved when the drive is back."
         case .lowerQuality(let expected, let got): "YouTube offered \(expected)p but delivered \(got)p, so it wasn't saved. Retry, or update yt-dlp."
+        case .needsFilm: "Downloaded. Identify the film to finish."
         case .other(let detail): detail
         }
     }

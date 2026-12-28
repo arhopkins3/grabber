@@ -73,6 +73,19 @@ final class YtDlp: @unchecked Sendable {
 }
 
 public enum Lister {
+    /// Title, tags and description of one video, without downloading it.
+    public static func details(_ id: String, browser: Browser) async throws -> VideoInfo {
+        let output = try await YtDlp(browser: browser).run(["-J", "--no-playlist"], url: YouTubeLink.videoURL(id))
+        return try JSONDecoder().decode(VideoInfo.self, from: output.stdout)
+    }
+
+    public static func playlists(_ link: YouTubeLink, browser: Browser) async throws -> [PlaylistLink] {
+        guard let url = link.playlistsPage else { return [] }
+        do {
+            return try PlaylistLink.decode(try await YtDlp(browser: browser).run(["-J", "--flat-playlist"], url: url).stdout)
+        } catch GrabError.other(let detail) where detail.contains("does not have a playlists tab") { return [] }
+    }
+
     public static func list(_ link: YouTubeLink, browser: Browser) async throws -> Listing {
         let url: String = switch link {
         case .videoInPlaylist(_, let list): YouTubeLink.playlist(id: list).url

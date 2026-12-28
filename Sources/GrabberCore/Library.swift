@@ -31,16 +31,26 @@ public struct Destination: Codable, Equatable, Sendable {
 actor Library {
     static let shared = Library()
 
-    func reserve(_ info: VideoInfo, layout: LibraryLayout, root: URL) throws -> (KodiPlacement, URL) {
+    func reserve(_ info: VideoInfo, layout: LibraryLayout, film: Film? = nil, episode: Episode? = nil, root: URL) throws -> (KodiPlacement, URL) {
         let fm = FileManager.default
         func folderURL(_ parts: [String]) -> URL { parts.reduce(root) { $0.appending(path: $1, directoryHint: .isDirectory) } }
-        let placement = KodiPlacement.plan(info, layout: layout) {
+        var placement = episode.map(KodiPlacement.episode) ?? KodiPlacement.plan(info, layout: layout, film: film) {
             (try? FileManager.default.contentsOfDirectory(atPath: $0.reduce(root) { $0.appending(path: $1) }.path)) ?? []
+        }
+        if film != nil || episode != nil, let existing = try? fm.contentsOfDirectory(atPath: folderURL(placement.folder).path),
+           existing.contains(where: { episode == nil || $0.hasPrefix(placement.baseName + ".") }) {
+            // Another copy of the same film or episode: keep both unless this video put it there.
+            let nfo = try? String(contentsOf: folderURL(placement.folder).appending(path: placement.baseName + ".nfo"), encoding: .utf8)
+            if nfo?.contains(">\(info.id)</uniqueid>") != true {
+                let name = placement.baseName + " [\(info.id)]"
+                placement.baseName = name
+                if film != nil { placement.folder = [name] }
+            }
         }
         let folder = folderURL(placement.folder)
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         // Writing the .nfo straight away is what reserves the episode number.
-        try Data(NFO.video(info, placement: placement).utf8).write(to: folder.appending(path: placement.baseName + ".nfo"))
+        try Data((film.map { NFO.film($0, info: info) } ?? episode.map { NFO.episode($0, info: info) } ?? NFO.video(info, placement: placement)).utf8).write(to: folder.appending(path: placement.baseName + ".nfo"))
         return (placement, folder)
     }
 

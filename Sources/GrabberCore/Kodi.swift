@@ -14,10 +14,15 @@ public struct KodiPlacement: Equatable, Sendable {
 
     /// `namesInFolder` lists what is already in a folder, so two uploads on one day
     /// get different episode numbers and a repeat download keeps its number.
-    public static func plan(_ info: VideoInfo, layout: LibraryLayout, namesInFolder: ([String]) -> [String]) -> KodiPlacement {
+    public static func plan(_ info: VideoInfo, layout: LibraryLayout, film: Film? = nil, namesInFolder: ([String]) -> [String]) -> KodiPlacement {
         let title = safeName(info.title, maxBytes: 120)
         switch layout {
         case .movies:
+            if let film {
+                // The plain "Name (Year)" that Kodi and other tools expect.
+                let name = safeName(film.title, maxBytes: 150) + (film.year.map { " (\($0))" } ?? "")
+                return .init(folder: [name], baseName: name)
+            }
             let name = "\(title) (\(info.date.year)) [\(info.id)]"
             return .init(folder: [name], baseName: name)
         case .tvShows:
@@ -42,6 +47,12 @@ public struct KodiPlacement: Equatable, Sendable {
         }
     }
 
+    static func episode(_ e: Episode) -> KodiPlacement {
+        let show = safeName(e.series.title, maxBytes: 150)
+        return .init(folder: [show, String(format: "Season %02d", e.season)], baseName: "\(show) - \(e.code)", showFolder: show,
+                     season: e.season, episode: e.number)
+    }
+
     private static func episodeCode(_ y: Int, _ m: Int, _ d: Int, _ i: Int) -> String {
         String(format: "S%04dE%02d%02d%02d", y, m, d, i)
     }
@@ -61,6 +72,31 @@ public struct KodiPlacement: Equatable, Sendable {
 }
 
 public enum NFO {
+    static func tag(_ name: String, _ value: String?) -> [String] { value.map { ["<\(name)>\(escape($0))</\(name)>"] } ?? [] }
+
+    static func actors(_ cast: [Film.Actor]) -> [String] {
+        cast.enumerated().map { order, actor in
+            let photo = actor.photo.flatMap { TMDB.imageURL($0, size: "h632")?.absoluteString }
+            return "<actor>" + (tag("name", actor.name) + tag("role", actor.role) + tag("order", String(order)) + tag("thumb", photo)).joined() + "</actor>"
+        }
+    }
+
+    public static func film(_ film: Film, info: VideoInfo) -> String {
+        var lines = tag("title", film.title) + tag("originaltitle", film.originalTitle) + tag("year", film.year.map(String.init))
+            + tag("premiered", film.released) + tag("plot", film.plot ?? info.description) + tag("tagline", film.tagline)
+        if let seconds = info.duration { lines += tag("runtime", String(max(1, Int((seconds / 60).rounded())))) }
+        if let rating = film.rating {
+            lines.append("<ratings><rating name=\"themoviedb\" max=\"10\" default=\"true\"><value>\(rating)</value><votes>\(film.votes ?? 0)</votes></rating></ratings>")
+        }
+        if let id = film.tmdbID { lines.append("<uniqueid type=\"tmdb\" default=\"true\">\(id)</uniqueid>") }
+        if let id = film.imdbID { lines.append("<uniqueid type=\"imdb\">\(escape(id))</uniqueid>") }
+        lines.append("<uniqueid type=\"youtube\"\(film.tmdbID == nil ? " default=\"true\"" : "")>\(escape(info.id))</uniqueid>")
+        lines += film.genres.flatMap { tag("genre", $0) } + film.countries.flatMap { tag("country", $0) }
+            + film.studios.flatMap { tag("studio", $0) } + film.directors.flatMap { tag("director", $0) }
+            + film.writers.flatMap { tag("credits", $0) }
+        return document("movie", lines + actors(film.cast))
+    }
+
     public static func video(_ info: VideoInfo, placement: KodiPlacement) -> String {
         let isEpisode = placement.showFolder != nil
         var lines = ["<title>\(escape(info.title))</title>"]
@@ -88,7 +124,7 @@ public enum NFO {
         return document("tvshow", lines)
     }
 
-    private static func document(_ root: String, _ lines: [String]) -> String {
+    static func document(_ root: String, _ lines: [String]) -> String {
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<\(root)>\n"
             + lines.map { "  \($0)\n" }.joined() + "</\(root)>\n"
     }
