@@ -14,6 +14,8 @@ public struct VideoInfo: Codable, Sendable {
         public var dynamic_range: String?
         public var filesize: Double?
         public var filesize_approx: Double?
+        /// Total bitrate in kbit/s.
+        public var tbr: Double?
     }
     public struct Chapter: Codable, Sendable {
         public var title: String?
@@ -58,8 +60,21 @@ public struct VideoInfo: Codable, Sendable {
     }
 
     public var expectedBytes: Double? {
-        let sizes = (requested_formats ?? []).compactMap { $0.filesize ?? $0.filesize_approx }
-        return sizes.isEmpty ? filesize_approx : sizes.reduce(0, +)
+        let sizes = streamBytes
+        return sizes.isEmpty ? filesize_approx : sizes.values.reduce(0, +)
+    }
+
+    /// Size of each stream by format ID. Empty unless every size is known: a partial sum
+    /// looks like a tiny download. YouTube gives no size for its segmented streams (often
+    /// the best video), so those are estimated from bitrate, which tends to run high.
+    public var streamBytes: [String: Double] {
+        var sizes: [String: Double] = [:]
+        for format in requested_formats ?? [] {
+            let estimate = format.tbr.flatMap { rate in duration.map { rate * 1000 / 8 * $0 } }
+            guard let id = format.format_id, let size = format.filesize ?? format.filesize_approx ?? estimate, size > 0 else { return [:] }
+            sizes[id] = size
+        }
+        return sizes
     }
 
     public var expectedHeight: Int? {

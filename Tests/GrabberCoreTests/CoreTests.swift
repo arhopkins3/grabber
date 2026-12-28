@@ -94,10 +94,36 @@ private func tempFolder() throws -> URL {
 
 @Suite struct ProgressTests {
     @Test func sumsStreams() {
-        let meter = Meter(expected: 200)
-        #expect(meter.update(YtDlp.parseProgress("\rGRAB|315|100|5.5")!) == 0.5)
-        #expect(meter.update(YtDlp.parseProgress("GRAB|251|50|NA")!) == 0.75)
+        let meter = Meter(streamBytes: ["315": 150, "251": 50])
+        #expect(meter.update(YtDlp.parseProgress("\rGRAB|315|5.5|75|150|NA|NA")!) == 0.375)
+        #expect(meter.update(YtDlp.parseProgress("GRAB|251|NA|25|50|NA|NA")!) == 0.875)
         #expect(YtDlp.parseProgress("[download] hello") == nil)
+    }
+    /// Sizes and progress lines recorded from iQGAM_jKHJk, whose video stream has no stated size.
+    @Test func segmentedVideoWithoutSize() throws {
+        let v = try info(#"""
+        {"id":"iQGAM_jKHJk","title":"t","duration":5675,"filesize_approx":73516377,"requested_formats":[
+         {"format_id":"616","height":800,"filesize":null,"filesize_approx":null,"tbr":4312.421},
+         {"format_id":"251","filesize":73516377,"tbr":103.641}]}
+        """#)
+        #expect(try #require(v.expectedBytes) > 2_058_358_605)
+        let meter = Meter(streamBytes: v.streamBytes)
+        func at(_ line: String) throws -> Double { 
+            let progress = try #require(YtDlp.parseProgress(line))
+            return try #require(meter.update(progress))
+        }
+        #expect(try at("GRAB|616|35587366|101629605|NA|64|1064") < 0.07)
+        let middle = try at("GRAB|616|48095226|990132258|NA|547|1064")
+        #expect(middle > 0.48 && middle < 0.54)
+        #expect(try at("GRAB|616|48095226|990132258|NA|540|1064") == middle)
+        let audio = try at("GRAB|251|52818259|18438440|73516377|NA|NA")
+        #expect(audio > 0.96 && audio < 1)
+        #expect(try at("GRAB|251|52818259|73516377|73516377|NA|NA") == 1)
+    }
+    @Test func unknownSizeIsNotAPartialSum() throws {
+        let v = try info(#"{"id":"x","title":"t","requested_formats":[{"format_id":"1"},{"format_id":"2","filesize":10}]}"#)
+        #expect(v.expectedBytes == nil && v.streamBytes.isEmpty)
+        #expect(Meter(streamBytes: [:]).update(YtDlp.parseProgress("GRAB|1|5|1|10|NA|NA")!) == nil)
     }
     @Test func listingFlattensTabs() throws {
         let json = #"{"title":"Chan","entries":[{"title":"Chan - Videos","entries":[{"id":"aaaaaaaaaaa","title":"A"},{"id":"bbbbbbbbbbb","live_status":"is_upcoming"}]},{"title":"Chan - Shorts","entries":[{"id":"aaaaaaaaaaa"},{"id":"ccccccccccc","title":"C"},null]}]}"#

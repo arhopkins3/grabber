@@ -86,7 +86,7 @@ public struct Pipeline: Sendable {
         let warning = try await fetchSubtitlesAndArtwork(info, infoFile: infoFile, work: work, ytDlp: ytDlp)
 
         onUpdate(.init(stage: .downloading(fraction: nil, bytesPerSecond: nil), title: info.title, quality: quality))
-        let meter = Meter(expected: info.expectedBytes)
+        let meter = Meter(streamBytes: info.streamBytes)
         let download = try await ytDlp.run(
             ["--no-playlist", "--newline", "--progress-delta", "0.5", "--progress-template", YtDlp.progressTemplate,
              "--concurrent-fragments", "4", "--merge-output-format", "mkv", "--remux-video", "mkv",
@@ -229,18 +229,27 @@ public struct Pipeline: Sendable {
     }
 }
 
-/// Adds up progress over the separate video and audio downloads.
+/// Combines the separate video and audio downloads into one figure, weighted by size.
 final class Meter: @unchecked Sendable {
-    private let expected: Double?
+    private let sizes: [String: Double]
     private let lock = NSLock()
-    private var bytes: [String: Double] = [:]
-    init(expected: Double?) { self.expected = expected }
+    private var done: [String: Double] = [:]
+    private var current: String?
+    private var highest = 0.0
 
+    init(streamBytes: [String: Double]) { sizes = streamBytes }
+
+    /// Nil when the overall progress can't be known; the bar then shows activity only.
     func update(_ progress: DownloadProgress) -> Double? {
         lock.withLock {
-            bytes[progress.format] = progress.bytes
-            guard let expected, expected > 0 else { return nil }
-            return min(1, bytes.values.reduce(0, +) / expected)
+            if let current, current != progress.format { done[current] = 1 }
+            current = progress.format
+            guard let fraction = progress.fraction else { return nil }
+            done[progress.format] = fraction
+            let total = sizes.values.reduce(0, +)
+            guard sizes[progress.format] != nil, total > 0 else { return nil }
+            highest = max(highest, sizes.reduce(0) { $0 + $1.value * (done[$1.key] ?? 0) } / total)
+            return min(1, highest)
         }
     }
 }

@@ -13,8 +13,9 @@ public enum Browser: String, Codable, CaseIterable, Sendable {
 
 struct DownloadProgress: Equatable {
     var format: String
-    var bytes: Double
     var speed: Double?
+    /// How much of this one stream is done, if yt-dlp knows.
+    var fraction: Double?
 }
 
 /// Runs yt-dlp. Browser cookies are only used after YouTube has refused an anonymous request.
@@ -54,14 +55,20 @@ final class YtDlp: @unchecked Sendable {
         return output
     }
 
-    static let progressTemplate = "download:GRAB|%(info.format_id)s|%(progress.downloaded_bytes)s|%(progress.speed)s"
+    static let progressTemplate = "download:GRAB|%(info.format_id)s|%(progress.speed)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.fragment_index)s|%(progress.fragment_count)s"
 
     static func parseProgress(_ line: String) -> DownloadProgress? {
         // The line may follow a carriage return.
         guard let start = line.range(of: "GRAB|") else { return nil }
         let parts = line[start.upperBound...].split(separator: "|", omittingEmptySubsequences: false)
-        guard parts.count == 3, let bytes = Double(parts[1]) else { return nil }
-        return .init(format: String(parts[0]), bytes: bytes, speed: Double(parts[2]))
+        guard parts.count == 6 else { return nil }
+        func ratio(_ done: Substring, _ total: Substring) -> Double? {
+            guard let done = Double(done), let total = Double(total), total > 0 else { return nil }
+            return min(1, done / total)
+        }
+        // Segmented streams have no total size, only a segment count.
+        return .init(format: String(parts[0]), speed: Double(parts[1]),
+                     fraction: ratio(parts[4], parts[5]) ?? ratio(parts[2], parts[3]))
     }
 }
 
